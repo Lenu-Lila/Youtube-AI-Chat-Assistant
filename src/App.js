@@ -1,14 +1,35 @@
 import { useState } from 'react';
 import Auth from './components/Auth';
-import Chat from './components/Chat';
+import MainLayout from './components/MainLayout';
 import './App.css';
 
 function App() {
-  const [user, setUser] = useState(() => localStorage.getItem('chatapp_user'));
+  const [user, setUser] = useState(() => {
+    try {
+      const raw = localStorage.getItem('chatapp_user');
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      if (typeof parsed === 'string') {
+        return { username: parsed, firstName: '', lastName: '' };
+      }
+      return {
+        username: parsed.username,
+        firstName: parsed.firstName || '',
+        lastName: parsed.lastName || '',
+      };
+    } catch {
+      return null;
+    }
+  });
 
-  const handleLogin = (username) => {
-    localStorage.setItem('chatapp_user', username);
-    setUser(username);
+  const handleLogin = (userObj) => {
+    const u = {
+      username: userObj.username,
+      firstName: userObj.firstName || '',
+      lastName: userObj.lastName || '',
+    };
+    localStorage.setItem('chatapp_user', JSON.stringify(u));
+    setUser(u);
   };
 
   const handleLogout = () => {
@@ -17,7 +38,7 @@ function App() {
   };
 
   if (user) {
-    return <Chat username={user} onLogout={handleLogout} />;
+    return <MainLayout user={user} onLogout={handleLogout} />;
   }
   return <Auth onLogin={handleLogin} />;
 }

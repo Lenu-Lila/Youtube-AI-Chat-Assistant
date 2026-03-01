@@ -1,8 +1,14 @@
 require('dotenv').config();
+require('dotenv').config({ path: require('path').join(__dirname, '..', '..', '.env') });
 const express = require('express');
+const path = require('path');
+const fs = require('fs');
 const { MongoClient, ObjectId } = require('mongodb');
 const bcrypt = require('bcryptjs');
 const cors = require('cors');
+const { google } = require('googleapis');
+const { YoutubeTranscript } = require('youtube-transcript');
+const { GoogleGenerativeAI } = require('@google/generative-ai');
 
 const app = express();
 app.use(cors());
@@ -47,7 +53,7 @@ app.get('/api/status', async (req, res) => {
 
 app.post('/api/users', async (req, res) => {
   try {
-    const { username, password, email } = req.body;
+    const { username, password, email, firstName, lastName } = req.body;
     if (!username || !password)
       return res.status(400).json({ error: 'Username and password required' });
     const name = String(username).trim().toLowerCase();
@@ -58,6 +64,8 @@ app.post('/api/users', async (req, res) => {
       username: name,
       password: hashed,
       email: email ? String(email).trim().toLowerCase() : null,
+      firstName: firstName ? String(firstName).trim() : '',
+      lastName: lastName ? String(lastName).trim() : '',
       createdAt: new Date().toISOString(),
     });
     res.json({ ok: true });
@@ -76,7 +84,12 @@ app.post('/api/users/login', async (req, res) => {
     if (!user) return res.status(401).json({ error: 'User not found' });
     const ok = await bcrypt.compare(password, user.password);
     if (!ok) return res.status(401).json({ error: 'Invalid password' });
-    res.json({ ok: true, username: name });
+    res.json({
+      ok: true,
+      username: name,
+      firstName: user.firstName || '',
+      lastName: user.lastName || '',
+    });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -203,6 +216,204 @@ app.get('/api/messages', async (req, res) => {
     res.json(msgs);
   } catch (err) {
     res.status(500).json({ error: err.message });
+  }
+});
+
+// ── YouTube Channel Metadata ─────────────────────────────────────────────────
+
+function parseChannelInput(urlOrHandle) {
+  const s = String(urlOrHandle).trim();
+  const handleMatch = s.match(/youtube\.com\/@([^/?\s]+)/i) || s.match(/^@?([^/?\s]+)$/);
+  if (handleMatch) {
+    const handle = handleMatch[1].startsWith('@') ? handleMatch[1] : `@${handleMatch[1]}`;
+    return { type: 'handle', value: handle };
+  }
+  const channelMatch = s.match(/youtube\.com\/channel\/(UC[\w-]+)/i);
+  if (channelMatch) return { type: 'channelId', value: channelMatch[1] };
+  return null;
+}
+
+app.post('/api/youtube/channel-metadata', async (req, res) => {
+  const apiKey = process.env.REACT_APP_YOUTUBE_API_KEY || process.env.YOUTUBE_API_KEY;
+  if (!apiKey) {
+    return res.status(500).json({ error: 'YouTube API key not configured (YOUTUBE_API_KEY or REACT_APP_YOUTUBE_API_KEY)' });
+  }
+
+  const { channelUrl, maxVideos = 10, saveAsFilename } = req.body;
+  const max = Math.min(100, Math.max(1, Number(maxVideos) || 10));
+  const parsed = parseChannelInput(channelUrl || '');
+  if (!parsed) {
+    return res.status(400).json({ error: 'Invalid channel URL. Use e.g. https://www.youtube.com/@handle or https://www.youtube.com/channel/UC...' });
+  }
+
+  res.setHeader('Content-Type', 'application/x-ndjson');
+  res.setHeader('Cache-Control', 'no-cache');
+  res.setHeader('Connection', 'keep-alive');
+  res.flushHeaders && res.flushHeaders();
+
+  const send = (obj) => {
+    res.write(JSON.stringify(obj) + '\n');
+  };
+
+  try {
+    const youtube = google.youtube({ version: 'v3', auth: apiKey });
+    let channelId = null;
+
+    if (parsed.type === 'channelId') {
+      channelId = parsed.value;
+    } else {
+      const channelsRes = await youtube.channels.list({
+        part: 'snippet,contentDetails',
+        forHandle: parsed.value,
+      });
+      const ch = channelsRes.data.items?.[0];
+      if (!ch) {
+        send({ type: 'error', message: 'Channel not found for: ' + parsed.value });
+        return res.end();
+      }
+      channelId = ch.id;
+    }
+
+    const channelRes = await youtube.channels.list({
+      part: 'snippet,contentDetails',
+      id: channelId,
+    });
+    const channel = channelRes.data.items?.[0];
+    const uploadsId = channel?.contentDetails?.relatedPlaylists?.uploads;
+    if (!uploadsId) {
+      send({ type: 'error', message: 'Could not get uploads playlist for channel' });
+      return res.end();
+    }
+
+    const videoIds = [];
+    let nextPageToken = null;
+    do {
+      const listRes = await youtube.playlistItems.list({
+        part: 'snippet',
+        playlistId: uploadsId,
+        maxResults: Math.min(50, max - videoIds.length),
+        pageToken: nextPageToken || undefined,
+      });
+      const items = listRes.data.items || [];
+      for (const item of items) {
+        const id = item.snippet?.resourceId?.videoId;
+        if (id) videoIds.push(id);
+        if (videoIds.length >= max) break;
+      }
+      nextPageToken = listRes.data.nextPageToken || null;
+      if (videoIds.length >= max || !nextPageToken) break;
+    } while (true);
+
+    const limitedIds = videoIds.slice(0, max);
+    const results = [];
+
+    for (let i = 0; i < limitedIds.length; i++) {
+      const videoId = limitedIds[i];
+      send({ type: 'progress', current: i + 1, total: limitedIds.length, videoId });
+
+      const videoRes = await youtube.videos.list({
+        part: 'snippet,contentDetails,statistics',
+        id: videoId,
+      });
+      const v = videoRes.data.items?.[0];
+      const snippet = v?.snippet || {};
+      const stats = v?.statistics || {};
+      const contentDetails = v?.contentDetails || {};
+
+      let transcript = null;
+      try {
+        const segments = await YoutubeTranscript.fetchTranscript(videoId);
+        transcript = Array.isArray(segments)
+          ? segments.map((seg) => ({
+              text: seg.text,
+              offset: seg.offset,
+              duration: seg.duration,
+            }))
+          : null;
+        if (transcript && transcript.length > 0) {
+          const fullText = transcript.map((t) => t.text).join(' ');
+          transcript = { segments: transcript, fullText };
+        }
+      } catch (_) {
+        transcript = null;
+      }
+
+      results.push({
+        videoId,
+        title: snippet.title || '',
+        description: snippet.description || '',
+        publishedAt: snippet.publishedAt || null,
+        duration: contentDetails.duration || null,
+        viewCount: stats.viewCount ? String(stats.viewCount) : null,
+        likeCount: stats.likeCount ? String(stats.likeCount) : null,
+        commentCount: stats.commentCount ? String(stats.commentCount) : null,
+        transcript,
+      });
+    }
+
+    send({ type: 'done', data: results });
+
+    if (saveAsFilename && typeof saveAsFilename === 'string') {
+      const safeName = path.basename(saveAsFilename).replace(/[^a-zA-Z0-9._-]/g, '_');
+      const publicDir = path.join(__dirname, '..', 'public');
+      const filePath = path.join(publicDir, safeName);
+      try {
+        if (!fs.existsSync(publicDir)) fs.mkdirSync(publicDir, { recursive: true });
+        fs.writeFileSync(
+          filePath,
+          JSON.stringify({ channelUrl, maxVideos: max, videos: results }, null, 2),
+          'utf8'
+        );
+      } catch (e) {
+        console.error('Failed to write public file:', e.message);
+      }
+    }
+
+    res.end();
+  } catch (err) {
+    send({ type: 'error', message: err.message || String(err) });
+    res.end();
+  }
+});
+
+// ── Generate Image (anchor + prompt) ─────────────────────────────────────────
+app.post('/api/generate-image', async (req, res) => {
+  try {
+    const apiKey = process.env.REACT_APP_GEMINI_API_KEY || process.env.GEMINI_API_KEY;
+    if (!apiKey) {
+      return res.status(500).json({ error: 'Gemini API key not configured' });
+    }
+    const { prompt, anchorBase64 } = req.body;
+    if (!prompt || typeof prompt !== 'string') {
+      return res.status(400).json({ error: 'prompt is required' });
+    }
+    const genAI = new GoogleGenerativeAI(apiKey);
+    const model = genAI.getGenerativeModel({ model: 'gemini-2.0-flash' });
+    const parts = [{ text: `Generate an image: ${prompt}. Respond with only the generated image, no text.` }];
+    if (anchorBase64) {
+      parts.unshift({
+        inlineData: {
+          mimeType: 'image/png',
+          data: anchorBase64,
+        },
+      });
+    }
+    const result = await model.generateContent(parts);
+    const response = result.response;
+    const candidate = response.candidates?.[0];
+    const imagePart = candidate?.content?.parts?.find((p) => p.inlineData && p.inlineData.data);
+    if (imagePart?.inlineData) {
+      return res.json({
+        data: imagePart.inlineData.data,
+        mimeType: imagePart.inlineData.mimeType || 'image/png',
+      });
+    }
+    res.status(502).json({
+      error: 'Model did not return an image. Try using an Imagen-capable API or another service for image generation.',
+    });
+  } catch (err) {
+    console.error('[generate-image]', err.message);
+    res.status(500).json({ error: err.message || 'Image generation failed' });
   }
 });
 
